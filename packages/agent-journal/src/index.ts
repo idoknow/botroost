@@ -5,6 +5,7 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   rmdir,
   truncate,
   unlink,
@@ -82,6 +83,182 @@ const parseJson = (value: unknown): Json => {
 };
 const equal = (left: Json, right: Json): boolean =>
   canonicalize(left) === canonicalize(right);
+
+// A lock directory can outlive the process that created it: the agent gets
+// SIGKILLed (node pressure, OOM) and container restarts never re-run the pod's
+// init container, so `journal is locked` would stick until someone deletes the
+// pod by hand. Reclaim only when the recorded owner provably no longer exists.
+const LOCK_WRITE_GRACE_MS = 60_000;
+
+interface LockOwner {
+  pid: number;
+  bootId?: string | undefined;
+  startTicks?: number | undefined;
+}
+
+const parseLockOwner = (raw: string): LockOwner | undefined => {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (value === null || typeof value !== "object") return undefined;
+  const { pid, bootId, startTicks } = value as {
+    pid?: unknown;
+    bootId?: unknown;
+    startTicks?: unknown;
+  };
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0)
+    return undefined;
+  return {
+    pid,
+    bootId: typeof bootId === "string" && bootId !== "" ? bootId : undefined,
+    startTicks:
+      typeof startTicks === "number" && Number.isFinite(startTicks)
+        ? startTicks
+        : undefined,
+  };
+};
+
+const isProcessAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+interface ProcessIdentity {
+  state: string;
+  startTicks: number;
+}
+
+const readProcessIdentity = async (
+  pid: number,
+): Promise<ProcessIdentity | undefined> => {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    // Field 3 is the state, field 22 the start time in ticks since boot. Ticks
+    // are compared between records, never converted to wall-clock time, so the
+    // result does not depend on CLK_TCK or on clock adjustments.
+    const startTicks = Number(fields[19]);
+    if (!Number.isFinite(startTicks)) return undefined;
+    return { state: fields[0] ?? "", startTicks };
+  } catch {
+    return undefined;
+  }
+};
+
+const readBootId = async (): Promise<string | undefined> => {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const bootId = (
+      await readFile("/proc/sys/kernel/random/boot_id", "utf8")
+    ).trim();
+    return bootId === "" ? undefined : bootId;
+  } catch {
+    return undefined;
+  }
+};
+
+const removeStaleLock = async (
+  lockPath: string,
+  owner: { present: boolean; raw: string },
+): Promise<boolean> => {
+  const lockOwnerPath = `${lockPath}/owner.json`;
+  let entries: string[];
+  try {
+    entries = await readdir(lockPath);
+  } catch {
+    return false;
+  }
+  if (owner.present) {
+    // Exactly the record we just inspected: anything else needs a human.
+    if (entries.length !== 1 || entries[0] !== "owner.json") return false;
+    try {
+      if ((await readFile(lockOwnerPath, "utf8")) !== owner.raw) return false;
+    } catch {
+      return false;
+    }
+    try {
+      await unlink(lockOwnerPath);
+    } catch {
+      return false;
+    }
+  } else if (entries.length !== 0) {
+    return false;
+  }
+  try {
+    await rmdir(lockPath);
+    return true;
+  } catch {
+    // Something appeared between the check and the rmdir: put the owner record
+    // back so the lock stays exactly as we found it.
+    if (owner.present)
+      await writeFile(lockOwnerPath, owner.raw, {
+        encoding: "utf8",
+        mode: 0o600,
+      }).catch(() => undefined);
+    return false;
+  }
+};
+
+const reclaimStaleLock = async (lockPath: string): Promise<boolean> => {
+  const lockOwnerPath = `${lockPath}/owner.json`;
+  let stat;
+  try {
+    stat = await lstat(lockPath);
+  } catch {
+    return false;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+  let raw = "";
+  let present = true;
+  try {
+    raw = await readFile(lockOwnerPath, "utf8");
+  } catch {
+    present = false;
+  }
+  const owner = present ? parseLockOwner(raw) : undefined;
+  if (!owner) {
+    // Missing or unreadable record: only a crash between mkdir and the owner
+    // write leaves this, and that window is milliseconds — wait out any write
+    // in flight instead of stealing a lock that is being set up.
+    if (Date.now() - stat.mtimeMs < LOCK_WRITE_GRACE_MS) return false;
+    return removeStaleLock(lockPath, { present, raw });
+  }
+  const bootId = await readBootId();
+  // A record from another kernel boot (host reboot, different node sharing the
+  // volume) cannot be verified from here; leave it to the init container or an
+  // operator rather than guessing.
+  if (
+    owner.bootId !== undefined &&
+    bootId !== undefined &&
+    owner.bootId !== bootId
+  )
+    return false;
+  const identity = await readProcessIdentity(owner.pid);
+  if (identity !== undefined) {
+    // Exited but not yet reaped: the lock owner is gone either way.
+    if (identity.state === "Z") return removeStaleLock(lockPath, { present, raw });
+    // Same boot: equal start ticks mean this PID still runs the process that
+    // took the lock; different ticks mean the PID was reused after that
+    // process died.
+    if (owner.startTicks !== undefined && bootId !== undefined)
+      return identity.startTicks === owner.startTicks
+        ? false
+        : removeStaleLock(lockPath, { present, raw });
+    // Alive and unverifiable (legacy record or non-Linux): fail closed.
+    return false;
+  }
+  if (isProcessAlive(owner.pid)) return false;
+  return removeStaleLock(lockPath, { present, raw });
+};
+
 export class FileAgentJournal {
   private queue: Promise<void> = Promise.resolve();
   private closed = false;
@@ -106,13 +283,21 @@ export class FileAgentJournal {
       pid: process.pid,
       createdAt: new Date().toISOString(),
       nonce: crypto.randomUUID(),
+      // Identify this exact process across restarts: the PID alone is reused
+      // (containers usually start the app as PID 1), so a reclaim decision
+      // also needs the kernel boot and the process start tick.
+      bootId: await readBootId(),
+      startTicks: (await readProcessIdentity(process.pid))?.startTicks,
     });
-    try {
-      await mkdir(lockPath, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST")
-        throw new Error(`journal is locked: ${path}`, { cause: error });
-      throw error;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await mkdir(lockPath, { mode: 0o700 });
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (attempt > 0 || !(await reclaimStaleLock(lockPath)))
+          throw new Error(`journal is locked: ${path}`, { cause: error });
+      }
     }
     const releaseOwnedLock = async (): Promise<void> => {
       let current: string;

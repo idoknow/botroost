@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   chmod,
   lstat,
@@ -7,6 +8,7 @@ import {
   readdir,
   rename,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +20,14 @@ import {
 } from "../src/index.js";
 const pathFor = async () =>
   join(await mkdtemp(join(tmpdir(), "journal-")), "journal.jsonl");
+const bootId = async () => {
+  if (process.platform !== "linux") return undefined;
+  try {
+    return (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+  } catch {
+    return undefined;
+  }
+};
 describe("journal durability and ordering", () => {
   it("persists failed outcomes without inventing a successful effect and reopens them",async()=>{
     const path=await pathFor();let journal=await FileAgentJournal.open(path);
@@ -133,15 +143,125 @@ describe("journal durability and ordering", () => {
     const second = await FileAgentJournal.open(path);
     await second.close();
   });
-  it("fails closed on an old lock directory instead of reclaiming it", async () => {
+  it("reclaims a lock whose owning process is gone", async () => {
+    const path = await pathFor();
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    await writeFile(
+      `${path}.lock/owner.json`,
+      JSON.stringify({
+        pid: dead,
+        createdAt: new Date().toISOString(),
+        nonce: "dead-owner",
+      }),
+    );
+    const journal = await FileAgentJournal.open(path);
+    await journal.close();
+    await expect(lstat(`${path}.lock`)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+  it("fails closed while a live process still holds the lock", async () => {
     const path = await pathFor();
     await mkdir(`${path}.lock`, { mode: 0o700 });
     await writeFile(
       `${path}.lock/owner.json`,
-      JSON.stringify({ pid: 2147483647, createdAt: "2000-01-01T00:00:00.000Z" }),
+      JSON.stringify({
+        pid: process.pid,
+        createdAt: new Date().toISOString(),
+        nonce: "live-owner",
+      }),
     );
     await expect(FileAgentJournal.open(path)).rejects.toThrow(/locked/);
     expect(await readdir(`${path}.lock`)).toEqual(["owner.json"]);
+  });
+  it.skipIf(process.platform !== "linux")(
+    "reclaims a lock whose PID was reused by a newer process",
+    async () => {
+      const path = await pathFor();
+      await mkdir(`${path}.lock`, { mode: 0o700 });
+      await writeFile(
+        `${path}.lock/owner.json`,
+        JSON.stringify({
+          pid: process.pid,
+          createdAt: "2000-01-01T00:00:00.000Z",
+          nonce: "reused-pid",
+          bootId: await bootId(),
+          // This process cannot have started one tick after boot.
+          startTicks: 1,
+        }),
+      );
+      const journal = await FileAgentJournal.open(path);
+      await journal.close();
+    },
+  );
+  it("fails closed on a live owner recorded without process identity", async () => {
+    const path = await pathFor();
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    await writeFile(
+      `${path}.lock/owner.json`,
+      JSON.stringify({
+        pid: process.pid,
+        createdAt: "2000-01-01T00:00:00.000Z",
+        nonce: "legacy-owner",
+      }),
+    );
+    await expect(FileAgentJournal.open(path)).rejects.toThrow(/locked/);
+  });
+  it("fails closed on a lock taken in another kernel boot", async () => {
+    const path = await pathFor();
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    await writeFile(
+      `${path}.lock/owner.json`,
+      JSON.stringify({
+        pid: 1,
+        createdAt: "2000-01-01T00:00:00.000Z",
+        nonce: "other-boot",
+        bootId: "00000000-0000-0000-0000-000000000000",
+        startTicks: 1,
+      }),
+    );
+    await expect(FileAgentJournal.open(path)).rejects.toThrow(/locked/);
+  });
+  it("waits out a fresh lock directory that has no owner record yet", async () => {
+    const path = await pathFor();
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    await expect(FileAgentJournal.open(path)).rejects.toThrow(/locked/);
+  });
+  it("reclaims a lock directory orphaned before its owner record was written", async () => {
+    const path = await pathFor();
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    const old = new Date(Date.now() - 10 * 60_000);
+    await utimes(`${path}.lock`, old, old);
+    const journal = await FileAgentJournal.open(path);
+    await journal.close();
+  });
+  it("reclaims an old lock with an unreadable owner record", async () => {
+    const path = await pathFor();
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    await writeFile(`${path}.lock/owner.json`, "not json");
+    const old = new Date(Date.now() - 10 * 60_000);
+    await utimes(`${path}.lock`, old, old);
+    const journal = await FileAgentJournal.open(path);
+    await journal.close();
+  });
+  it("leaves a stale lock untouched when it holds foreign contents", async () => {
+    const path = await pathFor();
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    await mkdir(`${path}.lock`, { mode: 0o700 });
+    await writeFile(
+      `${path}.lock/owner.json`,
+      JSON.stringify({
+        pid: dead,
+        createdAt: new Date().toISOString(),
+        nonce: "dead-owner",
+      }),
+    );
+    await writeFile(`${path}.lock/foreign`, "keep");
+    const before = await readFile(`${path}.lock/owner.json`, "utf8");
+    await expect(FileAgentJournal.open(path)).rejects.toThrow(/locked/);
+    expect(await readFile(`${path}.lock/foreign`, "utf8")).toBe("keep");
+    expect(await readFile(`${path}.lock/owner.json`, "utf8")).toBe(before);
   });
   it("rejects non-directory and symlink lock paths", async () => {
     const path = await pathFor();
